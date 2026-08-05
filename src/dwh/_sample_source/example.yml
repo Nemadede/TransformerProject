@@ -1,0 +1,122 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Transformer Pipeline — Canonical Spec Reference
+#
+# This file documents every supported key. Copy it as a starting point for
+# a new table spec. Keys marked [NOT IMPLEMENTED] are reserved for future use.
+# ─────────────────────────────────────────────────────────────────────────────
+
+dependencies:
+
+    dwh:
+        with_update:
+          # DWH tables whose SK changes cascade FK SK updates into this table.
+          # Must be processed before this table (enforced by topological sort).
+          # Format: schema.table_name  (matches the folder/file path under src/dwh/)
+          - schema.table_name
+
+        without_update:
+          # DWH tables this table references for FK SK resolution at write time,
+          # but whose SK changes do NOT cascade into this table.
+          # Declared here for documentation only — not yet processed by the pipeline.
+          # [NOT IMPLEMENTED]
+          - schema.table_name
+
+
+
+columns:
+  # One entry per output column in the DWH table, in the order they appear in Iceberg.
+  #
+  # Auto-prepended (not listed here):
+  #   <db>__<table>_id  or  <table>_id   — natural key (LongType)
+  #
+  # Auto-appended audit tail (not listed here):
+  #   <table>_sk                          — surrogate key (IntegerType, required)
+  #   ACTIVE_VERSION                      — SCD2 flag (BooleanType, required)
+  #   ACTIVE_VERSION_DATE_START_INCLUDED  — SCD2 window start (TimestampType)
+  #   ACTIVE_VERSION_DATE_END_EXCLUDED    — SCD2 window end (TimestampType)
+  #   INSERT_DATE / INSERT_JOB            — creation audit (TimestampType / StringType)
+  #   UPDATE_DATE / UPDATE_JOB            — mutation audit (TimestampType / StringType)
+  #
+  # For every column whose `dependency` is set, a paired _sk column is automatically
+  # inserted immediately after it (e.g. country_id → country_sk, IntegerType).
+
+  - name: column_name
+    # Output column name in the DWH table. Stored uppercase in Iceberg.
+
+    nature: common
+    # common    — value passed through from the event bus payload field named by `expression`
+    # computed  — value derived by evaluating `expression` as a Python expression
+
+    expression: source_field_name
+    # common:   name of the field in the event bus JSON payload
+    # computed: Python expression evaluated against the row dict at write time
+    #           Available builtins: bool, int, float, str, round, safe_div(a, b)
+    #           Example: bool(can_sell)  |  round(amount / 100, 2)
+
+    type: varchar
+    # Iceberg storage type for this column. One of:
+    #   varchar | string | text        → StringType
+    #   int | integer | bigint         → LongType
+    #   float | double                 → DoubleType
+    #   boolean | bool                 → BooleanType
+    #   timestamp                      → TimestampType
+    #   date                           → DateType
+
+    default:
+    # Value written to this column when it is added to an existing table (schema evolution).
+    #
+    # Rules:
+    #   varchar / number / timestamp / date:
+    #     empty | null | "no" | "none"  →  NULL for existing rows (no backfill write)
+    #     any other value               →  that value is written to all existing rows
+    #
+    #   boolean:
+    #     must be explicitly True or False — any other value raises an error at runtime
+
+    dependency:
+    # DWH table this column references for foreign-key SK resolution.
+    # Format: schema.table_name  (must also appear in dependencies.dwh above)
+    #
+    # When set:
+    #   • The _id column is kept as-is in the schema.
+    #   • A paired _sk column (IntegerType) is auto-inserted immediately after it.
+    #   • At write time the pipeline looks up the active SK from the dependency table.
+    #   • SK sentinel values: -1 = not found, -2 = null id, -3 = id field missing in payload
+    #   • If the dependency is in `with_update`, SK references cascade on dependency update.
+    #   • If the dependency is in `without_update`, no cascade occurs.
+
+    pii:
+    # Personal Information Identifier
+    # Options:
+    #      false: default Value
+    #     direct: Alone identifies a person (e.g. first_name, last_name, email_address, phone_number, date_of_birth, identification, address)
+    #     indirect:	Identifies in combination with other fields ( e.g.	gender, city, zip_code, referral_code, ip_address )
+    #     sensitive: Sensitive when linked to identity (e.g.	document_url, insurance_number, phone_id )
+
+
+  # ── Example: passthrough column ─────────────────────────────────────────
+  - name: first_name
+    nature: common
+    expression: first_name
+    type: varchar
+    default:
+    dependency:
+    pii: direct
+
+  # ── Example: computed column ─────────────────────────────────────────────
+  - name: can_sell
+    nature: computed
+    expression: bool(can_sell)
+    type: boolean
+    default: False
+    dependency:
+    pii: false
+
+  # ── Example: foreign-key column (auto-generates country_id_sk) ───────────
+  - name: country_id
+    nature: common
+    expression: country_id
+    type: int
+    default:
+    dependency: country.country
+    pii: indirect

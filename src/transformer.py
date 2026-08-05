@@ -21,8 +21,8 @@ from pyiceberg.expressions import EqualTo, And, In as IcebergIn
 
 log = logging.getLogger(__name__)
 
-LAKE_EVENT_BUS_PROD = 'lake_stage' # todo: change to prod, and no hardcoding
-LAKE_EVENT_BUS_STAGE = 'lake_stage'
+LAKE_EVENT_BUS_PROD = 'lake_ejara_prod' # todo: change to prod, and no hardcoding
+LAKE_EVENT_BUS_STAGE = 'lake_ejara_stage'
 
 def read_table_spec(file_path):
     import yaml
@@ -58,16 +58,21 @@ def safe_record_batch_reader(scan):
             first = False
         yield batch.cast(clean_schema)
 
-def scan_event_bus(catalog, db_name: str, table_name: str, event_bus_ns: str = LAKE_EVENT_BUS_PROD):
-    log.info("Reading event bus for db_name=%s table_name=%s", db_name, table_name)
+def scan_event_bus(catalog, connection_name: str, table_name: str, schema_name: str | None = None, event_bus_ns: str = LAKE_EVENT_BUS_PROD):
+    log.info("Reading event bus for connection=%s schema=%s table=%s", connection_name, schema_name, table_name)
     table = catalog.load_table((event_bus_ns, 'event_bus'))
 
     latest_snapshot = table.current_snapshot()
     log.info("Scanning snapshot %s (ts=%s)", latest_snapshot.snapshot_id, latest_snapshot.timestamp_ms)
 
+    if schema_name:
+        row_filter = f"connection_name = '{connection_name}' AND schema_name = '{schema_name}' AND table_name = '{table_name}'"
+    else:
+        row_filter = f"connection_name = '{connection_name}' AND table_name = '{table_name}'"
+
     scan = table.scan(
-        snapshot_id=latest_snapshot.snapshot_id, #Todo: Add full history,
-        row_filter=f"db_name = '{db_name}' AND table_name = '{table_name}'",
+        snapshot_id=latest_snapshot.snapshot_id,
+        row_filter=row_filter,
         limit=1000
     )
 
@@ -89,66 +94,11 @@ def process_batch(batch: pa.RecordBatch) -> tuple[list[dict], list]:
         raw = batch.column("data")[i].as_py()
         payload = json.loads(raw) if isinstance(raw, str) else raw
         records.append({**{k: serialize_value(v) for k, v in payload.items()}})
-        insert_dates.append(batch.column("insert_date")[i].as_py())
+        insert_dates.append(batch.column("insert_timestamp")[i].as_py())
 
     return records, insert_dates
 
 
-def collect_event_bus_records(
-    catalog, db_name: str, table_name: str
-) -> tuple[list[dict], list]:
-    records, insert_dates = [], []
-    for batch in scan_event_bus(catalog, db_name, table_name):
-        r, d = process_batch(batch)
-        records.extend(r)
-        insert_dates.extend(d)
-    return records, insert_dates
-
-
-def merge_lake_records(
-    main_records: list[dict],
-    main_insert_dates: list,
-    secondaries: list[tuple],
-) -> tuple[list[dict], list]:
-    """Left-join secondary lake tables onto main records.
-
-    secondaries: list of (records, insert_dates, sec_key_col, main_key_col)
-    Multiple secondary rows per key: latest insert_date wins.
-    Orphan secondary rows (no matching main row): kept with 'id' = sec_key value,
-    main-side columns will resolve to None in write_chunk.
-    """
-    lookups = []
-    for sec_records, sec_insert_dates, sec_key, main_key in secondaries:
-        lookup: dict = {}
-        for rec, ins_date in zip(sec_records, sec_insert_dates):
-            k = rec.get(sec_key)
-            if k is None:
-                continue
-            if k not in lookup or ins_date > lookup[k][1]:
-                lookup[k] = (rec, ins_date)
-        lookups.append((lookup, sec_key, main_key))
-
-    result_records: list[dict] = []
-    result_insert_dates: list  = []
-    matched_keys = [set() for _ in lookups]
-
-    for rec, ins_date in zip(main_records, main_insert_dates):
-        merged = dict(rec)
-        for i, (lookup, _sec_key, main_key) in enumerate(lookups):
-            k = rec.get(main_key)
-            if k in lookup:
-                merged.update(lookup[k][0])
-                matched_keys[i].add(k)
-        result_records.append(merged)
-        result_insert_dates.append(ins_date)
-
-    for i, (lookup, _sec_key, _main_key) in enumerate(lookups):
-        for k, (rec, ins_date) in lookup.items():
-            if k not in matched_keys[i]:
-                result_records.append({**rec, "id": k})
-                result_insert_dates.append(ins_date)
-
-    return result_records, result_insert_dates
 
 
 # ─────────────────────────────────────────────
@@ -178,8 +128,8 @@ def _load_fk_lookup(catalog, dep_namespace: str, dep_table: str, foreign_ids: se
         return {}
 
     dep    = catalog.load_table(("dwh", dep_namespace, dep_table))
-    nk_col = dep.schema().fields[0].name
-    sk_col = nk_col[:-2] + "SK"
+    nk_col = dep.schema().fields[1].name
+    sk_col = dep.schema().fields[0].name
 
     arrow = dep.scan(
         row_filter=And(
@@ -209,58 +159,78 @@ _YAML_TYPE_MAP: dict = {
     "date":      DateType(),
 }
 
+_PII_LEVELS = {"direct", "indirect", "sensitive"}
+_PII_FALSY  = {None, False, "false", "no", "none", ""}
+
+def _normalize_pii(value) -> str:
+    """Normalize a YAML `pii` value to one of FALSE|DIRECT|INDIRECT|SENSITIVE."""
+    if value in _PII_FALSY:
+        return "FALSE"
+    if isinstance(value, str) and value.lower() in _PII_LEVELS:
+        return value.upper()
+    raise ValueError(f"Invalid pii value: {value!r}")
+
 
 def build_schema_from_yaml(
-    columns_info: list[dict],
+    yaml_cols: list[dict],
     natural_key: str,
     sk_col: str,
 ) -> tuple[Schema, list[str], dict[str, tuple]]:
-    """
-    Build Iceberg schema from YAML column definitions.
+    """Build DWH Iceberg schema from YAML column definitions.
+
+    Each column dict: name, nature (common|computed), expression, type, default, dependency.
+    A column with `dependency` set auto-generates a paired _sk column immediately after it.
+    Computed columns (nature=computed) are evaluated at write time via _evaluate().
 
     Returns:
-        iceberg_schema  – used for table creation
+        iceberg_schema  – used for table creation / schema evolution comparison
         field_names     – lowercase list of all fields for row dict construction
-        yaml_col_map    – {output_col_name: (expr, nature, dep_info)} for field mapping
+        yaml_col_map    – {col_name: (expr, nature, dep_info, default)} for FK SKs and computed cols only
     """
     field_id = 1
+    yaml_col_map: dict[str, tuple] = {}
+    payload_fields = []
 
-    # Natural key is the first payload field (remapped from source "id")
-    nk_field = NestedField(field_id=field_id, name=natural_key.upper(), field_type=LongType(), required=False)
+    sk_field = NestedField(field_id=field_id, name=sk_col.upper(), field_type=IntegerType(), required=True, doc="PII:FALSE")
+    payload_fields.append(sk_field)
     field_id += 1
 
-    yaml_col_map: dict[str, tuple] = {}
-    payload_fields = [nk_field]
+    nk_field = NestedField(field_id=field_id, name=natural_key.upper(), field_type=LongType(), required=False, doc="PII:FALSE")
+    payload_fields.append(nk_field)
+    field_id += 1
 
-    for col in columns_info:
-        col_name   = col["name"]
-        col_expr   = col.get("expression") or col_name
-        col_type   = (col.get("type") or "varchar").lower()
-        col_nature = col.get("nature", "common")
-
-        dep_str    = col.get("dependency") or ""
-        is_fk_sk   = col_name.endswith("_sk") and bool(dep_str)
-        dep_info   = tuple(dep_str.split(".")) if is_fk_sk else None
-        eff_nature = "foreign_sk" if is_fk_sk else col_nature
+    for col in (yaml_cols or []):
+        col_name    = col["name"]
+        col_nature  = (col.get("nature") or "common").lower()
+        col_expr    = col.get("expression") or col_name
+        col_type    = _YAML_TYPE_MAP.get((col.get("type") or "varchar").lower(), StringType())
         col_default = col.get("default")
+        col_dep     = col.get("dependency")  # e.g. "country.country_status"
 
         payload_fields.append(
-            NestedField(field_id=field_id, name=col_name.upper(),
-                        field_type=IntegerType() if is_fk_sk else _YAML_TYPE_MAP.get(col_type, StringType()),
-                        required=False)
+            NestedField(field_id=field_id, name=col_name.upper(), field_type=col_type, required=False, doc=f"PII:{_normalize_pii(col.get('pii'))}")
         )
-        yaml_col_map[col_name] = (col_expr, eff_nature, dep_info, col_default)
         field_id += 1
 
+        if col_dep:
+            dep_parts = tuple(col_dep.split("."))
+            sk_name = col_name[:-3] + "_sk"  # country_status_id → country_status_sk
+            payload_fields.append(
+                NestedField(field_id=field_id, name=sk_name.upper(), field_type=IntegerType(), required=False, doc="PII:FALSE")
+            )
+            yaml_col_map[sk_name] = (col_name, "foreign_sk", dep_parts, None)
+            field_id += 1
+        elif col_nature == "computed":
+            yaml_col_map[col_name] = (col_expr, "computed", None, col_default)
+
     audit_fields = [
-        NestedField(field_id=field_id,     name=sk_col.upper(),                       field_type=IntegerType(),   required=True),
-        NestedField(field_id=field_id + 1, name="ACTIVE_VERSION",                     field_type=BooleanType(),   required=True),
-        NestedField(field_id=field_id + 2, name="ACTIVE_VERSION_DATE_START_INCLUDED", field_type=TimestampType(), required=False),
-        NestedField(field_id=field_id + 3, name="ACTIVE_VERSION_DATE_END_EXCLUDED",   field_type=TimestampType(), required=False),
-        NestedField(field_id=field_id + 4, name="INSERT_DATE",                        field_type=TimestampType(), required=True),
-        NestedField(field_id=field_id + 5, name="INSERT_JOB",                         field_type=StringType(),    required=True),
-        NestedField(field_id=field_id + 6, name="UPDATE_DATE",                        field_type=TimestampType(), required=False),
-        NestedField(field_id=field_id + 7, name="UPDATE_JOB",                         field_type=StringType(),    required=False),
+        NestedField(field_id=field_id,     name="ACTIVE_VERSION",                     field_type=BooleanType(),   required=True,  doc="PII:FALSE"),
+        NestedField(field_id=field_id + 1, name="ACTIVE_VERSION_DATE_START_INCLUDED", field_type=TimestampType(), required=False, doc="PII:FALSE"),
+        NestedField(field_id=field_id + 2, name="ACTIVE_VERSION_DATE_END_EXCLUDED",   field_type=TimestampType(), required=False, doc="PII:FALSE"),
+        NestedField(field_id=field_id + 3, name="INSERT_TIMESTAMP",                   field_type=TimestampType(), required=True,  doc="PII:FALSE"),
+        NestedField(field_id=field_id + 4, name="INSERT_JOB",                         field_type=StringType(),    required=True,  doc="PII:FALSE"),
+        NestedField(field_id=field_id + 5, name="UPDATE_DATE",                        field_type=TimestampType(), required=False, doc="PII:FALSE"),
+        NestedField(field_id=field_id + 6, name="UPDATE_JOB",                         field_type=StringType(),    required=False, doc="PII:FALSE"),
     ]
 
     all_fields     = payload_fields + audit_fields
@@ -286,7 +256,7 @@ def setup_table(
         log.info("Creating namespace: dwh")
         catalog.create_namespace(dwh_ns)
     else:
-        log.info("Namespace already exists: dwh")
+        log.info("Namespace already exists: dwh") # Todo: Bucket is already called dwh, so we will remove the dwh here and take it one namespace down
 
     schema_ns = ("dwh", target_namespace)
     if schema_ns not in catalog.list_namespaces(dwh_ns):
@@ -305,6 +275,116 @@ def setup_table(
         log.info("Table already exists: dwh/%s/%s", target_namespace, target_table)
 
     return catalog.load_table(full_identifier)
+
+
+# ─────────────────────────────────────────────
+# Schema evolution
+# ─────────────────────────────────────────────
+
+_NULL_SENTINELS = {None, "", "no", "null", "none"}
+
+def evolve_schema_if_needed(
+    catalog,
+    table,
+    new_iceberg_schema: Schema,
+    yaml_cols: list[dict],
+    field_names: list[str],
+) -> object:
+    """Detect columns in new_iceberg_schema absent from the existing table, add them, and backfill defaults.
+
+    Boolean columns without an explicit True/False default raise ValueError.
+    varchar/number columns with no default are left NULL (no rewrite needed).
+    Columns with a non-null default trigger a full table scan + overwrite.
+    """
+    existing_names = {f.name.upper() for f in table.schema().fields}
+    existing_docs  = {f.name.upper(): f.doc for f in table.schema().fields}
+    new_fields = [f for f in new_iceberg_schema.fields if f.name.upper() not in existing_names]
+    doc_updates = [
+        f for f in new_iceberg_schema.fields
+        if f.name.upper() in existing_names and f.doc != existing_docs.get(f.name.upper())
+    ]
+
+    if not new_fields and not doc_updates:
+        return table
+
+    col_defaults: dict[str, object] = {}
+    if new_fields:
+        log.info("Schema evolution: adding %d new column(s): %s", len(new_fields), [f.name for f in new_fields])
+
+        # Build {UPPER_COL_NAME: default} from yaml_cols (only payload columns; _sk cols default NULL)
+        for col in (yaml_cols or []):
+            col_name    = col["name"].upper()
+            col_type    = (col.get("type") or "varchar").lower()
+            col_default = col.get("default")
+            col_dep     = col.get("dependency")
+
+            if col_type in ("boolean", "bool"):
+                if col_default not in (True, False):
+                    raise ValueError(
+                        f"Boolean column '{col['name']}' must have an explicit True or False default "
+                        f"for schema evolution; got: {col_default!r}"
+                    )
+
+            col_defaults[col_name] = col_default
+            if col_dep:
+                sk_name = col["name"][:-3] + "_sk"
+                col_defaults[sk_name.upper()] = None  # _sk columns always backfill as NULL
+
+    if doc_updates:
+        log.info("Schema evolution: syncing doc on %d existing column(s): %s", len(doc_updates), [f.name for f in doc_updates])
+
+    with table.update_schema() as update:
+        for f in new_fields:
+            update.add_column(f.name, f.field_type, doc=f.doc)
+        for f in doc_updates:
+            update.update_column(f.name, doc=f.doc)
+
+    table = catalog.load_table(table.identifier)
+
+    if not new_fields:
+        return table
+
+    # Determine which new columns need an actual write (non-null default)
+    cols_to_backfill = {
+        f.name.lower(): col_defaults.get(f.name.upper())
+        for f in new_fields
+        if col_defaults.get(f.name.upper()) not in _NULL_SENTINELS
+    }
+
+    if not cols_to_backfill:
+        log.info("Schema evolution: all new columns default to NULL, no backfill write needed")
+        return table
+
+    log.info("Schema evolution: backfilling %d column(s): %s", len(cols_to_backfill), cols_to_backfill)
+
+    arrow = table.scan().to_arrow()
+    if arrow.num_rows == 0:
+        return table
+
+    arrow_schema = schema_to_pyarrow(table.schema())
+
+    def _coerce(val, arrow_type):
+        if val is None:
+            return val
+        if pa.types.is_timestamp(arrow_type) and isinstance(val, date) and not isinstance(val, datetime):
+            return datetime(val.year, val.month, val.day)
+        return val
+
+    updated_rows = []
+    for i in range(arrow.num_rows):
+        row = {col.lower(): arrow.column(col)[i].as_py() for col in arrow.schema.names}
+        for col_name, default_val in cols_to_backfill.items():
+            row[col_name] = default_val
+        updated_rows.append(row)
+
+    columns = {}
+    for idx, f in enumerate(table.schema().fields):
+        at = arrow_schema.field(idx).type
+        columns[f.name] = [_coerce(r[f.name.lower()], at) for r in updated_rows]
+
+    table.overwrite(pa.table(columns, schema=arrow_schema))
+    log.info("Schema evolution: backfill complete (%d rows updated)", arrow.num_rows)
+    return table
 
 
 # ─────────────────────────────────────────────
@@ -338,10 +418,19 @@ def write_chunk(
         for key, ids in fk_foreign_ids.items()
     }
 
-    # ── 2. Apply YAML expression mappings ────────────────────────────────
+    # ── 2. Apply column mappings (passthrough + FK SKs + computed) ───────
+    _audit_cols = {
+        sk_col.lower(), "active_version",
+        "active_version_date_start_included", "active_version_date_end_excluded",
+        "insert_timestamp", "insert_job", "update_date", "update_job",
+    }
+    passthrough_cols = [f for f in field_names if f not in set(yaml_col_map) | _audit_cols | {id_col}]
+
     mapped = []
     for raw, insert_date in zip(batch_records, insert_dates):
         row = {id_col: raw["id"]}
+        for col in passthrough_cols:
+            row[col] = raw.get(col)
         for out_name, (expr, nature, dep_info, default) in yaml_col_map.items():
             if nature == "foreign_sk":
                 if expr not in raw:
@@ -355,7 +444,7 @@ def write_chunk(
                 row[out_name] = _evaluate(expr, nature, raw, default)
         mapped.append(row)
 
-    # ── 2. SCD2: read existing active rows for incoming keys ─────────────
+    # ── 3. SCD2: read existing active rows for incoming keys ─────────────
     incoming_key_values = [r[id_col] for r in mapped]
     existing_by_key: dict = {}
 
@@ -372,12 +461,7 @@ def write_chunk(
 
     log.info("SCD2: %d existing active rows matched in this chunk", len(existing_by_key))
 
-    # ── 3. Filter to rows that actually need writing ─────────────────────
-    _audit_cols = {
-        sk_col.lower(), "active_version",
-        "active_version_date_start_included", "active_version_date_end_excluded",
-        "insert_date", "insert_job", "update_date", "update_job",
-    }
+    # ── 4. Filter to rows that actually need writing ─────────────────────
     business_cols = [f for f in field_names if f not in _audit_cols]
 
     pending: list[tuple] = []  # (mapped_record, insert_date, existing | None)
@@ -392,7 +476,7 @@ def write_chunk(
         log.info("SCD2: all %d incoming rows unchanged, nothing to write (job=%s)", len(batch_records), job_id)
         return
 
-    # ── 4. Fetch max SK only when there is work to do ────────────────────
+    # ── 5. Fetch max SK only when there is work to do ────────────────────
     sk_arrow   = table.scan(selected_fields=[sk_col.upper()]).to_arrow()
     sk_counter = (max(sk_arrow.column(sk_col.upper()).to_pylist()) + 1) if sk_arrow.num_rows > 0 else 1
 
@@ -418,7 +502,7 @@ def write_chunk(
                 "active_version":                     True,
                 "active_version_date_start_included": insert_date,
                 "active_version_date_end_excluded":   None,
-                "insert_date":                        existing["insert_date"],
+                "insert_timestamp":                   existing["insert_timestamp"],
                 "insert_job":                         existing["insert_job"],
                 "update_date":                        now,
                 "update_job":                         job_id,
@@ -430,7 +514,7 @@ def write_chunk(
                 "active_version":                     True,
                 "active_version_date_start_included": insert_date,
                 "active_version_date_end_excluded":   None,
-                "insert_date":                        now,
+                "insert_timestamp":                   now,
                 "insert_job":                         job_id,
                 "update_date":                        None,
                 "update_job":                         None,
@@ -439,15 +523,24 @@ def write_chunk(
         sk_counter += 1
         # Todo: Deleted
 
-    # ── 5. Write ──────────────────────────────────────────────────────────
+    # ── 6. Write ──────────────────────────────────────────────────────────
     arrow_schema = schema_to_pyarrow(table.schema())
 
     def to_arrow(row_dicts):
         def _coerce(val, arrow_type):
             if val is None:
                 return val
-            if pa.types.is_timestamp(arrow_type) and isinstance(val, date) and not isinstance(val, datetime):
-                return datetime(val.year, val.month, val.day)
+            if pa.types.is_timestamp(arrow_type):
+                if isinstance(val, str):
+                    return datetime.fromisoformat(val)
+                if isinstance(val, date) and not isinstance(val, datetime):
+                    return datetime(val.year, val.month, val.day)
+            if pa.types.is_date(arrow_type) and isinstance(val, str):
+                return date.fromisoformat(val)
+            if pa.types.is_integer(arrow_type) and isinstance(val, str):
+                return int(val)
+            if pa.types.is_boolean(arrow_type) and not isinstance(val, bool):
+                return bool(val)
             return val
 
         columns = {}
@@ -488,8 +581,8 @@ def find_superseded_sks(dep_table) -> dict[int, tuple]:
     if arrow.num_rows == 0:
         return {}
 
-    nk_col = dep_table.schema().fields[0].name
-    sk_col = nk_col[:-2] + "SK"
+    nk_col = dep_table.schema().fields[1].name
+    sk_col = dep_table.schema().fields[0].name
 
     active_by_nk:  dict = {}       # nk → (sk, start_date)
     closed_by_nk:  dict = {}       # nk → [sk, ...]

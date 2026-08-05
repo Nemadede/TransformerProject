@@ -1,0 +1,46 @@
+dependencies:
+    dwh:
+        with_update:
+          - nellys_coin_v1.country_status
+        without_update:
+
+columns:
+  - name: country_name_en
+    nature: common
+    expression: country_name_en
+    type: varchar
+    default:
+    dependency:
+    pii: false
+
+  - name: country_name_fr
+    nature: common
+    expression: country_name_fr
+    type: varchar
+    default:
+    dependency:
+    pii: false
+
+  - name: country_code
+    nature: common
+    expression: country_code
+    type: varchar
+    default:
+    dependency:
+    pii: false
+
+  - name: short_country_code
+    nature: common
+    expression: short_country_code
+    type: varchar
+    default:
+    dependency:
+    pii: false
+
+  - name: country_status_id
+    nature: common
+    expression: country_status_id
+    type: int
+    default:
+    dependency: nellys_coin_v1.country_status
+  pii: false

@@ -2,21 +2,10 @@ dependencies:
     dwh:
         with_update:
         without_update:
-    lake:
-        ejara:
-            tables:
-                - name: country_status # Table name in the lake (will be prefixed with source_name)
-                  key: id # Primary key or foreign key column
-                  creation_date: date_creation
-                  update_date: date_update
-                  join: # Optional: join configuration
-                  to:  # Table to join to (in same source)
-                  on:  # Column to join on
 
 columns:
     - name: country_status_description
       nature: common
-      table: ejara.country_status
       expression: country_status_description
       type: varchar
       dependency:
@@ -27,7 +16,6 @@ columns:
 
     - name: is_default
       nature: computed
-      table: ejara.country_status
       expression: bool(is_default)
       type: boolean
       dependency:
@@ -37,7 +25,6 @@ columns:
       formula:
     - name: country_is_active
       nature: computed
-      table: ejara.country_status
       expression: bool(country_is_active)
       type: boolean
       dependency:
@@ -45,4 +32,3 @@ columns:
       default: no
       file:
       formula:
-

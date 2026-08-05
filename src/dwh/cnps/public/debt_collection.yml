@@ -1,0 +1,27 @@
+dependencies:
+    dwh:
+        with_update:
+          - cnps.customer
+        without_update:
+
+columns:
+  - name: customer_id
+    nature: common
+    expression: customer_id
+    type: int
+    default:
+    dependency: cnps.customer
+
+  - name: total_debt_collected
+    nature: common
+    expression: total_debt_collected
+    type: float
+    default:
+    dependency:
+
+  - name: reference
+    nature: common
+    expression: reference
+    type: varchar
+    default:
+    dependency:

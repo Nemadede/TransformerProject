@@ -1,0 +1,86 @@
+dependencies:
+    dwh:
+        with_update:
+          - nellys_coin_v1.country
+        without_update:
+          - nellys_coin_v1.customer
+
+columns:
+  - name: customer_id
+    nature: common
+    expression: customer_id
+    type: int
+    default:
+    dependency: nellys_coin_v1.customer
+
+  - name: first_name
+    nature: common
+    expression: first_name
+    type: varchar
+    default:
+    dependency:
+    pii: direct
+
+  - name: last_name
+    nature: common
+    expression: last_name
+    type: varchar
+    default:
+    dependency:
+    pii: direct
+
+  - name: date_of_birth
+    nature: common
+    expression: date_of_birth
+    type: date
+    default:
+    dependency:
+    pii: indirect
+
+  - name: gender
+    nature: common
+    expression: gender
+    type: varchar
+    default:
+    dependency:
+    pii: indirect
+
+  - name: address
+    nature: common
+    expression: address
+    type: varchar
+    default:
+    dependency:
+    pii: direct
+
+  - name: city
+    nature: common
+    expression: city
+    type: varchar
+    default:
+    dependency:
+    pii: indirect
+
+  - name: preferred_language
+    nature: common
+    expression: preferred_language
+    type: varchar
+    default:
+    dependency:
+    pii: 'false'
+
+  - name: country_of_residence_id
+    nature: common
+    expression: country_of_residence_id
+    type: int
+    default:
+    dependency: nellys_coin_v1.country
+    pii: indirect
+
+  - name: country_of_birth_id
+    nature: common
+    expression: country_of_birth_id
+    type: int
+    default:
+    dependency: nellys_coin_v1.country
+    pii: indirect

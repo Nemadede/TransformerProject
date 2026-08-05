@@ -1,0 +1,62 @@
+dependencies:
+    dwh:
+        with_update:
+          - nellys_coin_v1.customer
+        without_update:
+
+columns:
+  - name: nellys_coin_id
+    nature: common
+    expression: nellys_coin_id
+    type: int
+    default:
+    dependency: nellys_coin_v1.customer
+
+  - name: username
+    nature: common
+    expression: username
+    type: varchar
+    default:
+    dependency:
+
+  - name: full_name
+    nature: common
+    expression: full_name
+    type: varchar
+    default:
+    dependency:
+
+  - name: email_address
+    nature: common
+    expression: email_address
+    type: varchar
+    default:
+    dependency:
+
+  - name: phone_number
+    nature: common
+    expression: phone_number
+    type: varchar
+    default:
+    dependency:
+
+  - name: customer_type
+    nature: common
+    expression: customer_type
+    type: varchar
+    default:
+    dependency:
+
+  - name: preferred_language
+    nature: common
+    expression: preferred_language
+    type: varchar
+    default:
+    dependency:
+
+  - name: status
+    nature: computed
+    expression: status
+    type: varchar
+    default:
+    dependency:

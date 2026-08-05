@@ -1,0 +1,36 @@
+dependencies:
+    dwh:
+        with_update:
+        without_update:
+
+columns:
+  - name: referal_code
+    nature: common
+    expression: referal_code
+    type: varchar
+    default:
+    dependency:
+    pii: 'false'
+
+  - name: username
+    nature: common
+    expression: username
+    type: varchar
+    default:
+    dependency:
+    pii: 'false'
+
+  - name: can_sell
+    nature: computed
+    expression: bool(can_sell)
+    type: boolean
+    default: False
+    dependency:
+
+  - name: phone_number
+    nature: common
+    expression: phone_number
+    type: varchar
+    default:
+    dependency:
+    pii: direct

@@ -1,6 +1,7 @@
 import logging
 import os
 from collections import deque
+from pathlib import Path
 
 # TODO: remove before prod — disables AWS SDK response checksum validation to avoid
 # transient OSError: Response checksums mismatch on slow network connections
@@ -10,9 +11,11 @@ os.environ["AWS_RESPONSE_CHECKSUM_VALIDATION"] = "when_required"
 import yaml
 
 from src.connection import get_prod_catalog, get_stage_catalog
-from src.transformer import read_table_spec, build_schema_from_yaml, setup_table, \
-    scan_event_bus, process_batch, write_chunk, collect_event_bus_records, merge_lake_records, \
-    find_superseded_sks, cascade_with_update
+from src.transformer import (
+    read_table_spec, build_schema_from_yaml, setup_table, evolve_schema_if_needed,
+    scan_event_bus, process_batch, write_chunk,
+    find_superseded_sks, cascade_with_update,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,15 +26,43 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
+def parse_spec_path(yml_path: str, dwh_root: str) -> tuple[str, str | None, str]:
+    """Return (connection_name, schema_name, table_name) from a spec path.
+
+    MySQL (flat):   dwh_root/<connection>/<table>.yml        → schema_name = None
+    Postgres:       dwh_root/<connection>/<schema>/<table>.yml
+    """
+    parts = Path(yml_path).relative_to(dwh_root).parts
+    table = Path(parts[-1]).stem
+    if len(parts) == 2:
+        return parts[0], None, table
+    return parts[0], parts[1], table
+
+
+def dwh_namespace(connection_name: str, schema_name: str | None) -> str:
+    """Derive the DWH namespace from connection + schema.
+
+    public schema collapses into the connection name (it's postgres's default,
+    carries no semantic meaning). Any other schema is appended with __.
+    """
+    if not schema_name or schema_name == "public":
+        return connection_name
+    return f"{connection_name}__{schema_name}"
+
+
 def discover_table_specs(dwh_root: str) -> list[str]:
     """Return all .yml file paths under dwh_root, one per table definition."""
     specs = []
-    for schema_dir in sorted(os.scandir(dwh_root), key=lambda e: e.name):
-        if not schema_dir.is_dir():
+    for connection_dir in sorted(os.scandir(dwh_root), key=lambda e: e.name):
+        if not connection_dir.is_dir() or connection_dir.name.startswith("_"):
             continue
-        for entry in sorted(os.scandir(schema_dir.path), key=lambda e: e.name):
-            if entry.is_file() and entry.name.endswith(".yml"):
-                specs.append(entry.path)
+        for child in sorted(os.scandir(connection_dir.path), key=lambda e: e.name):
+            if child.is_file() and child.name.endswith(".yml"):
+                specs.append(child.path)          # MySQL: connection/table.yml
+            elif child.is_dir():
+                for grandchild in sorted(os.scandir(child.path), key=lambda e: e.name):
+                    if grandchild.is_file() and grandchild.name.endswith(".yml"):
+                        specs.append(grandchild.path)  # Postgres: connection/schema/table.yml
     return specs
 
 
@@ -41,9 +72,8 @@ def topological_sort_specs(specs: list[str]) -> list[str]:
     path_to_deps = {}
 
     for path in specs:
-        schema = os.path.basename(os.path.dirname(path))
-        table  = os.path.splitext(os.path.basename(path))[0]
-        ident  = f"{schema}.{table}"
+        connection, schema, table = parse_spec_path(path, "src/dwh")
+        ident = f"{dwh_namespace(connection, schema)}.{table}"
         id_to_path[ident] = path
 
         with open(path) as f:
@@ -85,61 +115,33 @@ def process_table(read_catalog, write_catalog, yml_path: str) -> None:
     log.info("Processing spec: %s", yml_path)
     yml_file = read_table_spec(yml_path)
 
-    dwh_schema_name = os.path.basename(os.path.dirname(yml_path))
-    dwh_table_name  = os.path.splitext(os.path.basename(yml_path))[0]
-    dependencies    = yml_file['dependencies']
-    lake_info       = dependencies['lake']
-    columns_info    = yml_file['columns']
+    connection_name, schema_name, lake_table_name = parse_spec_path(yml_path, "src/dwh")
+    dwh_schema_name = dwh_namespace(connection_name, schema_name)
 
-    lake_db_name         = list(lake_info.keys())[0]
-    all_lake_tables      = lake_info[lake_db_name]['tables']
-    main_lake_table      = all_lake_tables[0]['name']
-    join_table_infos     = all_lake_tables[1:]
-    natural_key_col_name = f'{lake_db_name}__{main_lake_table}_id' if lake_db_name != main_lake_table else f'{main_lake_table}_id'
-    sk_key_col_name      = f'{lake_db_name}__{main_lake_table}_sk'  if lake_db_name != main_lake_table else f'{main_lake_table}_sk'
+    dependencies = yml_file['dependencies']
+    yaml_cols    = yml_file.get('columns') or []
+
+    natural_key_col_name = f'{connection_name}__{lake_table_name}_id' if connection_name != lake_table_name else f'{lake_table_name}_id'
+    sk_key_col_name      = f'{connection_name}__{lake_table_name}_sk'  if connection_name != lake_table_name else f'{lake_table_name}_sk'
 
     iceberg_schema, field_names, yaml_col_map = build_schema_from_yaml(
-        columns_info, natural_key_col_name, sk_key_col_name
+        yaml_cols, natural_key_col_name, sk_key_col_name,
     )
 
-    table = setup_table(write_catalog, dwh_schema_name, dwh_table_name, iceberg_schema)
+    table = setup_table(write_catalog, dwh_schema_name, lake_table_name, iceberg_schema)
+    table = evolve_schema_if_needed(write_catalog, table, iceberg_schema, yaml_cols, field_names)
 
-    if not join_table_infos:
-        batch_count = 0
-        for batch in scan_event_bus(read_catalog, lake_db_name, main_lake_table):
-            batch_count += 1
-            parsed, insert_dates = process_batch(batch)
-            write_chunk(
-                table, field_names, yaml_col_map, parsed, insert_dates,
-                natural_key_col_name, sk_key_col_name,
-                read_catalog,
-            )
-        if batch_count == 0:
-            log.warning("No event bus data found for %s.%s — table left unchanged", lake_db_name, main_lake_table)
-    else:
-        main_records, main_insert_dates = collect_event_bus_records(read_catalog, lake_db_name, main_lake_table)
-
-        secondaries = []
-        for jt in join_table_infos:
-            sec_name = jt['name']
-            sec_key  = jt['key']
-            on_str   = jt.get('on') or ''
-            main_key = on_str.split('.')[-1] if on_str else sec_key
-            sec_records, sec_insert_dates = collect_event_bus_records(read_catalog, lake_db_name, sec_name)
-            secondaries.append((sec_records, sec_insert_dates, sec_key, main_key))
-            log.info("Collected %d records from %s.%s for join", len(sec_records), lake_db_name, sec_name)
-
-        merged_records, merged_insert_dates = merge_lake_records(main_records, main_insert_dates, secondaries)
-
-        if not merged_records:
-            log.warning("No event bus data found for %s.%s — table left unchanged", lake_db_name, main_lake_table)
-        else:
-            log.info("Writing %d merged records for %s.%s", len(merged_records), lake_db_name, main_lake_table)
-            write_chunk(
-                table, field_names, yaml_col_map, merged_records, merged_insert_dates,
-                natural_key_col_name, sk_key_col_name,
-                read_catalog,
-            )
+    batch_count = 0
+    for batch in scan_event_bus(read_catalog, connection_name, lake_table_name, schema_name):
+        batch_count += 1
+        parsed, insert_dates = process_batch(batch)
+        write_chunk(
+            table, field_names, yaml_col_map, parsed, insert_dates,
+            natural_key_col_name, sk_key_col_name,
+            write_catalog,
+        )
+    if batch_count == 0:
+        log.warning("No event bus data found for %s.%s.%s — table left unchanged", connection_name, schema_name, lake_table_name)
 
     with_update_deps = (dependencies.get('dwh') or {}).get('with_update') or []
     for dep_str in with_update_deps:
@@ -147,8 +149,9 @@ def process_table(read_catalog, write_catalog, yml_path: str) -> None:
         dep_dwh_table = write_catalog.load_table(("dwh", dep_namespace, dep_table_name))
         dep_id        = tuple(dep_str.split("."))
         fk_sk_cols    = [
-            col_name for col_name, (_expr, nature, dep_info, _default) in yaml_col_map.items()
-            if nature == "foreign_sk" and dep_info == dep_id
+            col['name'][:-3] + '_sk'
+            for col in yaml_cols
+            if col.get('dependency') and tuple(col['dependency'].split('.')) == dep_id
         ]
         log.info("cascade_with_update: checking dependency %s (fk_cols=%s)", dep_str, fk_sk_cols)
         superseded = find_superseded_sks(dep_dwh_table)
